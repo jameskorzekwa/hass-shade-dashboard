@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import time
+from datetime import timedelta
 from unittest.mock import AsyncMock, MagicMock, patch
 
-from homeassistant.core import Context, HomeAssistant
+from homeassistant.core import Context, HomeAssistant, State
+from homeassistant.util import dt as dt_util
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
-from custom_components.shade_dashboard import _async_move_group
+import custom_components.shade_dashboard as shade_dashboard
+from custom_components.shade_dashboard import DEFERRED_KEY, _async_move_group
 from custom_components.shade_dashboard.const import (
     DOMAIN,
     MOVE_FAILED_EVENT,
@@ -441,6 +445,11 @@ async def test_manual_group_move_skips_unavailable_member() -> None:
 
     overrides.set_overridden.assert_called_once_with(available, True)
     assert tracker.async_move_group_verified.await_args.args[0] == [SHADES["ko2"]]
+    # The unavailable member is handed to the wait-for-return task instead.
+    hass.async_create_background_task.assert_called_once()
+    retry = hass.async_create_background_task.call_args.args[0]
+    assert retry.cr_frame.f_locals["waiting"] == [unavailable]
+    retry.close()
 
 
 async def test_manual_group_move_skips_calibrating_member() -> None:
@@ -683,3 +692,188 @@ async def test_move_group_service_accepts_group(hass: HomeAssistant) -> None:
     tracker.async_move_group_verified.assert_awaited_once()
     sources = tracker.async_move_group_verified.await_args.args[0]
     assert set(sources) == {SHADES[s] for s in ("u1", "u2", "u3", "l1", "l2")}
+
+
+# --- group moves that arrive during a hub outage -------------------------------
+
+
+class _OutageHass:
+    """A MagicMock hass whose cover states can go unavailable and come back."""
+
+    def __init__(self, monkeypatch, entities: list[str], wait: float = 2.0) -> None:
+        monkeypatch.setattr(shade_dashboard, "UNAVAILABLE_POLL", 0.01)
+        monkeypatch.setattr(shade_dashboard, "UNAVAILABLE_WAIT", wait)
+        self.states: dict[str, State] = {}
+        self.tasks: list[asyncio.Task] = []
+        self.tracker = MagicMock()
+        self.tracker.has_gateway_id.return_value = True
+        self.tracker.is_calibrating.return_value = False
+        self.tracker.async_move_group_verified = AsyncMock()
+        self.overrides = MagicMock()
+        self.overrides.is_overridden.return_value = False
+        self.hass = MagicMock()
+        self.hass.data = {TRACKER_KEY: self.tracker, OVERRIDE_MANAGER_KEY: self.overrides}
+        self.hass.states.get.side_effect = self.states.get
+        self.hass.services.async_call = AsyncMock()
+        self.hass.async_create_background_task.side_effect = self._background
+        for entity in entities:
+            self.set(entity, "closed")
+
+    def _background(self, coro, name=None):
+        task = asyncio.create_task(coro)
+        self.tasks.append(task)
+        return task
+
+    def set(self, entity: str, state: str, age: float = 0) -> None:
+        changed = dt_util.utcnow() - timedelta(seconds=age)
+        self.states[entity] = State(entity, state, last_changed=changed)
+
+    async def move(self, entities: list[str], position: int, **extra) -> None:
+        call = MagicMock()
+        call.context = Context()
+        call.data = {"entity_id": entities, "position": position, "respect_overrides": True, **extra}
+        await _async_move_group(self.hass, call)
+
+    async def finish(self) -> None:
+        await asyncio.gather(*self.tasks)
+
+    @property
+    def moves(self) -> list[tuple[list[str], float]]:
+        return [call.args for call in self.tracker.async_move_group_verified.await_args_list]
+
+
+KO1, KO2 = abstract_entity("ko1"), abstract_entity("ko2")
+
+
+async def test_move_during_outage_runs_when_shades_return(monkeypatch) -> None:
+    """Regression 2026-12-06: the 8:00 open ran while every shade was
+    unavailable for a minute and moved nothing. It now waits for them."""
+    env = _OutageHass(monkeypatch, [KO1, KO2])
+    env.set(KO1, "unavailable")
+    env.set(KO2, "unavailable")
+
+    await env.move([KO1, KO2], 100)
+
+    assert env.moves == []  # the service returns without blocking on the outage
+    assert len(env.tasks) == 1
+    env.set(KO1, "closed")
+    env.set(KO2, "closed")
+    await env.finish()
+    assert env.moves == [([SHADES["ko1"], SHADES["ko2"]], 1.0)]
+    assert env.hass.data[DEFERRED_KEY] == {}
+
+
+async def test_available_members_move_at_once_and_the_rest_follow(monkeypatch) -> None:
+    env = _OutageHass(monkeypatch, [KO1, KO2])
+    env.set(KO1, "unavailable")
+
+    await env.move([KO1, KO2], 100)
+
+    assert env.moves == [([SHADES["ko2"]], 1.0)]
+    env.set(KO1, "closed")
+    await env.finish()
+    assert env.moves == [([SHADES["ko2"]], 1.0), ([SHADES["ko1"]], 1.0)]
+
+
+async def test_shade_still_unavailable_after_wait_is_reported(monkeypatch, caplog) -> None:
+    env = _OutageHass(monkeypatch, [KO1], wait=0.05)
+    env.set(KO1, "unavailable")
+
+    with caplog.at_level(logging.WARNING, logger="custom_components.shade_dashboard"):
+        await env.move([KO1], 100)
+        await env.finish()
+
+    assert env.moves == []
+    assert f"skipped shades still unavailable after 0 s: {KO1}" in caplog.text
+    assert env.hass.data[DEFERRED_KEY] == {}
+
+
+async def test_long_offline_shade_is_not_waited_for(monkeypatch) -> None:
+    """A shade that has been offline for hours (dead battery) is not an outage."""
+    env = _OutageHass(monkeypatch, [KO1, KO2])
+    env.set(KO1, "unavailable", age=2 * 3600)
+
+    await env.move([KO1, KO2], 100)
+
+    assert env.tasks == []
+    assert env.moves == [([SHADES["ko2"]], 1.0)]
+    assert env.hass.data[DEFERRED_KEY] == {}
+
+
+async def test_newer_command_replaces_a_waiting_one(monkeypatch) -> None:
+    env = _OutageHass(monkeypatch, [KO1])
+    env.set(KO1, "unavailable")
+
+    await env.move([KO1], 100)
+    await env.move([KO1], 0)
+    env.set(KO1, "open")
+    await env.finish()
+
+    assert env.moves == [([SHADES["ko1"]], 0.0)]
+
+
+async def test_newer_command_to_available_shade_cancels_waiting_one(monkeypatch) -> None:
+    env = _OutageHass(monkeypatch, [KO1])
+    env.set(KO1, "unavailable")
+    await env.move([KO1], 100)
+
+    env.set(KO1, "closed")
+    await env.move([KO1], 0)
+    await env.finish()
+
+    assert env.moves == [([SHADES["ko1"]], 0.0)]
+
+
+async def test_member_lost_mid_move_is_retried_when_it_returns(monkeypatch) -> None:
+    """The outage reaches HA after the command was sent: the verified move
+    drops the member, so the service retries it when it is back."""
+    env = _OutageHass(monkeypatch, [KO1, KO2])
+
+    async def lose_ko1(sources, primary):
+        if len(env.moves) == 1:
+            env.set(KO1, "unavailable")
+
+    env.tracker.async_move_group_verified.side_effect = lose_ko1
+
+    await env.move([KO1, KO2], 100)
+    env.set(KO1, "closed")
+    await env.finish()
+
+    assert env.moves == [([SHADES["ko1"], SHADES["ko2"]], 1.0), ([SHADES["ko1"]], 1.0)]
+
+
+async def test_returning_shade_with_manual_override_is_left_alone(monkeypatch) -> None:
+    env = _OutageHass(monkeypatch, [KO1])
+    env.set(KO1, "unavailable")
+    await env.move([KO1], 100)
+
+    env.overrides.is_overridden.return_value = True
+    env.set(KO1, "closed")
+    await env.finish()
+
+    assert env.moves == []
+
+
+async def test_unload_cancels_waiting_moves(hass: HomeAssistant, monkeypatch) -> None:
+    monkeypatch.setattr(shade_dashboard, "UNAVAILABLE_POLL", 0.01)
+    entry = MockConfigEntry(domain=DOMAIN, data={})
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    tracker = hass.data[TRACKER_KEY]
+    tracker.has_gateway_id = lambda src: True
+    tracker.is_calibrating = lambda src: False
+    tracker.async_move_group_verified = AsyncMock()
+    hass.states.async_set(KO1, "unavailable")
+
+    await hass.services.async_call(
+        "shade_dashboard", "move_group", {"entity_id": [KO1], "position": 100}, blocking=True
+    )
+    tasks = list(hass.data[shade_dashboard.DEFERRED_TASKS_KEY])
+    assert len(tasks) == 1
+
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    await asyncio.gather(*tasks, return_exceptions=True)
+    assert tasks[0].cancelled()
+    tracker.async_move_group_verified.assert_not_awaited()
+    assert hass.data[DEFERRED_KEY] == {}

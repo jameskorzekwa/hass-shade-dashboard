@@ -11,14 +11,17 @@ core cover services; the window -> entity layout is passed to it from
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
+import time
 
 import voluptuous as vol
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import STATE_UNAVAILABLE, Platform
-from homeassistant.core import HomeAssistant, ServiceCall
+from homeassistant.core import Context, HomeAssistant, ServiceCall
 from homeassistant.helpers import config_validation as cv
+from homeassistant.util import dt as dt_util
 
 from .const import (
     DOMAIN,
@@ -57,50 +60,83 @@ MOVE_GROUP_SCHEMA = vol.Schema(
 )
 
 
-async def _async_move_group(hass: HomeAssistant, call: ServiceCall) -> None:
-    """Move a group of shades to one position in sync (no PowerView scenes).
+# A PowerView hub outage makes every shade unavailable for about a minute. A
+# group move that arrives during one waits this long for its members to return
+# instead of dropping them (2026-12-06: the 8:00 open ran inside an outage and
+# moved nothing).
+UNAVAILABLE_WAIT = 300.0
+UNAVAILABLE_POLL = 5.0
+# A shade unavailable for longer than this is offline, not in an outage: it is
+# skipped without waiting or warning.
+UNAVAILABLE_STALE = 3600.0
+DEFERRED_KEY = f"{DOMAIN}_deferred_moves"
+DEFERRED_TASKS_KEY = f"{DOMAIN}_deferred_move_tasks"
+
+
+def _is_unavailable(hass: HomeAssistant, entity: str) -> bool:
+    state = hass.states.get(entity)
+    return state is not None and state.state == STATE_UNAVAILABLE
+
+
+def _in_outage(hass: HomeAssistant, entity: str) -> bool:
+    """Whether an entity is unavailable recently enough to be worth waiting for."""
+    state = hass.states.get(entity)
+    if state is None or state.state != STATE_UNAVAILABLE:
+        return False
+    try:
+        return (dt_util.utcnow() - state.last_changed).total_seconds() <= UNAVAILABLE_STALE
+    except TypeError:
+        return True
+
+
+async def _async_move_entities(
+    hass: HomeAssistant,
+    entities: list[str],
+    position: int,
+    verify: bool,
+    respect_overrides: bool,
+    context: Context | None,
+) -> list[str]:
+    """Move the commandable members now; return the ones lost to an outage.
 
     Gateway-tracked members go out in a single synchronized positions call
     (verified + self-healing unless ``verify`` is explicitly disabled); untracked
     members (the RYSE main bedroom) go via their own cover, which handles routing
-    + the lock.
+    + the lock. The returned members were unavailable before the command or
+    became unavailable while it ran, so the caller retries them when they return.
     """
-    entities = list(call.data.get("entity_id") or [])
-    if "group" in call.data:
-        resolved = group_entities(call.data["group"])
-        if resolved is None:
-            _LOGGER.warning("Unknown move_group group %r", call.data["group"])
-            return
-        entities += resolved
     tracker = hass.data.get(TRACKER_KEY)
-    entities = list(dict.fromkeys(entities))
+    deferred: list[str] = []
     commandable: list[str] = []
     for entity in entities:
         state = hass.states.get(entity)
-        if state is None or state.state == STATE_UNAVAILABLE:
+        if state is None:
+            continue
+        if state.state == STATE_UNAVAILABLE:
+            if _in_outage(hass, entity):
+                deferred.append(entity)
+            else:
+                _LOGGER.debug("Group move skips %s: unavailable for over %d s", entity, UNAVAILABLE_STALE)
             continue
         source = source_for_abstract(entity)
         calibrating = bool(source and tracker is not None and tracker.is_calibrating(source) is True)
         if not calibrating:
             commandable.append(entity)
     entities = commandable
-    position = call.data["position"]
-    verify = call.data.get("verify", True)
-    respect_overrides = call.data.get("respect_overrides", False)
     overrides: OverrideManager | None = hass.data.get(OVERRIDE_MANAGER_KEY)
     if overrides is not None:
         if respect_overrides:
             entities = [entity for entity in entities if not overrides.is_overridden(entity)]
-            overrides.mark_automation_context(call.context)
+            overrides.mark_automation_context(context)
         else:
             for entity in entities:
                 overrides.set_overridden(entity, True)
-    tracked_sources: list[str] = []
+    tracked: dict[str, str] = {}  # source -> abstraction entity
     untracked: list[str] = []
     for entity in entities:
         source = source_for_abstract(entity)
         if source and tracker is not None and tracker.has_gateway_id(source):
-            tracked_sources.append(source)
+            tracked[source] = entity
         else:
             untracked.append(entity)
     # Do not make untracked shades wait for a potentially long PowerView
@@ -111,13 +147,100 @@ async def _async_move_group(hass: HomeAssistant, call: ServiceCall) -> None:
             "set_cover_position",
             {"entity_id": entity, "position": position},
             blocking=False,
-            context=call.context,
+            context=context,
         )
-    if tracked_sources and tracker is not None:
+    if tracked and tracker is not None:
         if verify:
-            await tracker.async_move_group_verified(tracked_sources, position / 100)
+            await tracker.async_move_group_verified(list(tracked), position / 100)
+            # The verified move drops a member whose source went unavailable
+            # mid-move (the hub outage reached HA after the command was sent).
+            deferred += [entity for entity in tracked.values() if _in_outage(hass, entity)]
         else:
-            await tracker.async_move_group(tracked_sources, position / 100)
+            await tracker.async_move_group(list(tracked), position / 100)
+    return deferred
+
+
+async def _async_retry_unavailable(
+    hass: HomeAssistant,
+    waiting: list[str],
+    token: object,
+    position: int,
+    verify: bool,
+    respect_overrides: bool,
+    context: Context | None,
+) -> None:
+    """Move the members an outage kept out of a group move once they return."""
+    registry: dict[str, object] = hass.data.setdefault(DEFERRED_KEY, {})
+    deadline = time.monotonic() + UNAVAILABLE_WAIT
+    owned = list(waiting)
+    try:
+        while waiting and time.monotonic() < deadline:
+            await asyncio.sleep(UNAVAILABLE_POLL)
+            # A newer group command for a shade replaces this one.
+            waiting = [entity for entity in waiting if registry.get(entity) is token]
+            back = [entity for entity in waiting if not _is_unavailable(hass, entity)]
+            if not back:
+                continue
+            _LOGGER.info("Shades available again, moving to %d%%: %s", position, ", ".join(back))
+            again = await _async_move_entities(hass, back, position, verify, respect_overrides, context)
+            waiting = [entity for entity in waiting if entity not in back or entity in again]
+    finally:
+        waiting = [entity for entity in waiting if registry.get(entity) is token]
+        for entity in owned:
+            if registry.get(entity) is token:
+                del registry[entity]
+    if waiting:
+        _LOGGER.warning(
+            "Group move to %d%% skipped shades still unavailable after %d s: %s",
+            position,
+            UNAVAILABLE_WAIT,
+            ", ".join(waiting),
+        )
+
+
+async def _async_move_group(hass: HomeAssistant, call: ServiceCall) -> None:
+    """Move a group of shades to one position in sync (no PowerView scenes).
+
+    Members that are unavailable because of a hub outage are not dropped: a
+    background task moves them when they return, and warns if they do not.
+    """
+    entities = list(call.data.get("entity_id") or [])
+    if "group" in call.data:
+        resolved = group_entities(call.data["group"])
+        if resolved is None:
+            _LOGGER.warning("Unknown move_group group %r", call.data["group"])
+            return
+        entities += resolved
+    entities = list(dict.fromkeys(entities))
+    position = call.data["position"]
+    verify = call.data.get("verify", True)
+    respect_overrides = call.data.get("respect_overrides", False)
+    registry: dict[str, object] = hass.data.setdefault(DEFERRED_KEY, {})
+    token = object()
+    # This command replaces any older one still waiting for the same shade,
+    # from before it is sent until its own outcome is known.
+    for entity in entities:
+        registry[entity] = token
+    deferred = await _async_move_entities(hass, entities, position, verify, respect_overrides, call.context)
+    for entity in entities:
+        if entity not in deferred and registry.get(entity) is token:
+            del registry[entity]
+    deferred = [entity for entity in deferred if registry.get(entity) is token]
+    if not deferred:
+        return
+    _LOGGER.info(
+        "Group move to %d%%: waiting up to %d s for unavailable shades: %s",
+        position,
+        UNAVAILABLE_WAIT,
+        ", ".join(deferred),
+    )
+    tasks: set[asyncio.Task] = hass.data.setdefault(DEFERRED_TASKS_KEY, set())
+    task = hass.async_create_background_task(
+        _async_retry_unavailable(hass, deferred, token, position, verify, respect_overrides, call.context),
+        name=f"{DOMAIN} deferred group move",
+    )
+    tasks.add(task)
+    task.add_done_callback(tasks.discard)
 
 
 # Unified per-shade covers that front the real devices (see cover.py). Their
@@ -195,6 +318,8 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     unload tears down the sensor platform and stops the poller.
     """
     unloaded = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+    for task in list(hass.data.get(DEFERRED_TASKS_KEY, ())):
+        task.cancel()
     tracker = hass.data.pop(TRACKER_KEY, None)
     if tracker is not None:
         await tracker.stop()
